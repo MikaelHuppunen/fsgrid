@@ -51,6 +51,9 @@ inline static void cuda_error_fsgrid(cudaError_t err, const char *file, int line
    }
 }
 
+#define GPUTHREADS_FSGRID (32)
+#define gpuKernelShflDown_FSGRID(val, offset) __shfl_down_sync(0xffffffff, val, offset) //0xffffffff is a mask that tells cuda to include all threads in the warp
+
 #define PACK true
 #define UNPACK false
 
@@ -69,11 +72,65 @@ __global__ void parallel_for_GPU_kernel(
    auto j = (index - k*localSize0*localSize1) / localSize0;
    auto i = index - k*localSize0*localSize1 - j*localSize0;
 
+   if (index >= totalLocalSize) {
+      return;
+   }
+
    const auto s = makeStencilDevice(stencilConstants, i, j, k);
    const auto& tech = technical[s.ooo()];
    const auto sysBoundaryFlag = tech.sysBoundaryFlag;
    const auto sysBoundaryLayer = tech.sysBoundaryLayer;
+
    loop_body(coordinates, s, sysBoundaryFlag, sysBoundaryLayer);
+}
+
+/*! Parallelised for loop interface */
+template <typename Lambda, typename Reducer, typename AtomicReducer, typename T, typename REAL>
+__global__ void parallel_reduction_GPU_kernel(
+   std::span<T> technical, Lambda loop_body, StencilConstants stencilConstants, const Coordinates& coordinates, REAL neutral, Reducer reducer, AtomicReducer atomicReducer, REAL *result, FsIndex_t totalLocalSize, FsIndex_t localSize0, FsIndex_t localSize1
+){
+   auto index = blockIdx.x*blockDim.x + threadIdx.x;
+   auto k = index / (localSize0*localSize1);
+   auto j = (index - k*localSize0*localSize1) / localSize0;
+   auto i = index - k*localSize0*localSize1 - j*localSize0;
+
+   REAL thread_result = neutral;
+
+   if (index < totalLocalSize) {
+      const auto s = makeStencilDevice(stencilConstants, i, j, k);
+      const auto& tech = technical[s.ooo()];
+      const auto sysBoundaryFlag = tech.sysBoundaryFlag;
+      const auto sysBoundaryLayer = tech.sysBoundaryLayer;
+      thread_result = reducer(thread_result, loop_body(coordinates, s, sysBoundaryFlag, sysBoundaryLayer, neutral));
+   }
+
+   extern __shared__ REAL shared_result[];
+
+   const int indexInsideWarp = threadIdx.x % GPUTHREADS_FSGRID;
+   const int warpIndex = threadIdx.x / GPUTHREADS_FSGRID;
+
+   for (int offset = GPUTHREADS_FSGRID/2; offset > 0; offset /= 2) {
+      thread_result = reducer(thread_result, gpuKernelShflDown_FSGRID(thread_result, offset));
+   }
+
+   if (indexInsideWarp == 0) {
+      shared_result[warpIndex] = thread_result;
+   }
+
+   __syncthreads();
+
+   const int warpsPerBlock = blockDim.x/GPUTHREADS_FSGRID;
+
+   if (warpIndex == 0) {
+      thread_result = (indexInsideWarp < warpsPerBlock) ? shared_result[indexInsideWarp] : neutral;
+      for (int offset = (warpsPerBlock)/2; offset > 0; offset /= 2) {
+         thread_result = reducer(thread_result, gpuKernelShflDown_FSGRID(thread_result, offset));
+      }
+
+      if (indexInsideWarp == 0) {
+         atomicReducer(result, thread_result);
+      }
+   }
 }
 
 // Assumes x, y and z to belong to set [-1, 0, 1]
@@ -790,9 +847,6 @@ public:
    /*! Parallelised for loop interface */
    template <typename Lambda, typename TimerCallBack, typename T>
    void parallel_for_GPU(TimerCallBack timerCallBack, int timerId, std::span<T> technical, Lambda loop_body) {
-      // Using raw pointer for localSize;
-      // Workaround intel compiler bug in collapsed openmp loops
-      // see https://github.com/fmihpc/vlasiator/commit/604c81142729c5025a0073cd5dc64a24882f1675
       const FsIndex_t* localSize = &coordinates.localSize[0];
 
       FsIndex_t totalLocalSize = localSize[2]*localSize[1]*localSize[0];
@@ -892,6 +946,29 @@ public:
          timer.stop(getNumCells(), "Spatial Cells");
       }
       return result;
+   }
+
+   /*! Parallelised reduction loop interface */
+   template <typename Lambda, typename TimerCallBack, typename Reducer, typename AtomicReducer, typename T, typename REAL>
+   void parallel_reduction_GPU(TimerCallBack timerCallBack, int timerId, std::span<T> technical, Reducer reducer, AtomicReducer atomicReducer, const REAL neutral, REAL *result, Lambda loop_body) {
+      const FsIndex_t* localSize = &coordinates.localSize[0];
+
+      FsIndex_t totalLocalSize = localSize[2]*localSize[1]*localSize[0];
+
+      if(totalLocalSize == 0){
+         std::cout << "hi\n";
+         return;
+      }
+
+      FsIndex_t totalThreadsPerBlock = 256;
+      FsIndex_t blocksPerGrid = (totalLocalSize+totalThreadsPerBlock-1)/totalThreadsPerBlock;
+      FsIndex_t sharedMemorySize = (totalThreadsPerBlock / GPUTHREADS_FSGRID) * sizeof(REAL);
+
+      auto timer = timerCallBack(timerId);
+      parallel_reduction_GPU_kernel<<<blocksPerGrid, totalThreadsPerBlock, sharedMemorySize>>>(
+         technical, loop_body, stencilConstants, coordinates, neutral, reducer, atomicReducer, result, totalLocalSize, localSize[0], localSize[1]
+      );
+      timer.stop(getNumCells(), "Spatial Cells");
    }
 
 /*! Same as above parallel_for but without parallelization */
