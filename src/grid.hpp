@@ -35,13 +35,18 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+
+#ifdef USE_GPU
 #include <cuda_runtime.h>
+#endif
+
 #include <climits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 
+#ifdef USE_GPU
 /* Define the CUDA error checking macro */
 #define CHK_ERR_FSGRID(err) (cuda_error_fsgrid(err, __FILE__, __LINE__))
 inline static void cuda_error_fsgrid(cudaError_t err, const char *file, int line) {
@@ -56,10 +61,12 @@ inline static void cuda_error_fsgrid(cudaError_t err, const char *file, int line
 
 #define PACK true
 #define UNPACK false
+#endif
 
 namespace fsgrid_detail {
 using namespace fsgrid;
 
+#ifdef USE_GPU
 __device__ inline FsStencil makeStencilDevice(StencilConstants stencilConstants, int32_t x, int32_t y, int32_t z) { return FsStencil(x, y, z, stencilConstants); }
 
 /*! Parallelised for loop interface */
@@ -132,6 +139,7 @@ __global__ void parallel_reduction_GPU_kernel(
       }
    }
 }
+#endif
 
 // Assumes x, y and z to belong to set [-1, 0, 1]
 // returns a value in (inclusive) range [0, 26]
@@ -307,6 +315,7 @@ static std::array<MPI_Datatype, 27> generateMPITypes(const std::array<FsIndex_t,
    return types;
 }
 
+#ifdef USE_GPU
 namespace ghost_cell_data {
 
    struct GhostCellRegion {
@@ -538,6 +547,7 @@ private:
    char* host_send_ = nullptr;
    char* host_receive_ = nullptr;
 };
+#endif
 
 static std::vector<int32_t> taskPosToTask(MPI_Comm parentComm, MPI_Comm cartesianComm,
                                           const std::array<Task_t, 3>& numTasksPerDim) {
@@ -629,6 +639,7 @@ public:
     * \param MPI_Comm The MPI communicator this grid should use.
     * \param periodic An array specifying, for each dimension, whether it is to be treated as periodic.
     */
+   #ifdef USE_GPU
    FsGrid(const std::array<FsSize_t, 3>& globalSize, MPI_Comm parentComm, int32_t numProcs,
           const std::array<bool, 3>& periodic, const std::array<double, 3>& physicalGridSpacing,
           const std::array<double, 3>& physicalGlobalStart, const std::array<Task_t, 3>& decomposition = {0, 0, 0})
@@ -650,6 +661,23 @@ public:
             }
             return ghostBufferAllocator(bytes);
          }) {}
+   #else
+   FsGrid(const std::array<FsSize_t, 3>& globalSize, MPI_Comm parentComm, int32_t numProcs,
+          const std::array<bool, 3>& periodic, const std::array<double, 3>& physicalGridSpacing,
+          const std::array<double, 3>& physicalGlobalStart, const std::array<Task_t, 3>& decomposition = {0, 0, 0})
+       : numProcs(numProcs),
+         comm3d(createCartesianCommunicator(
+             parentComm, computeNumTasksPerDim(globalSize, decomposition, numProcs, stencil), periodic, numProcs)),
+         rank(getCartesianRank(comm3d)), coordinates(physicalGridSpacing, physicalGlobalStart, globalSize, periodic,
+                                                     decomposition, getTaskPosition(comm3d), numProcs, stencil),
+         tasks(taskPosToTask(parentComm, comm3d, coordinates.numTasksPerDim)),
+         neighbourIndexToRank(
+             mapNeigbourIndexToRank(getTaskPosition(comm3d), coordinates.numTasksPerDim, periodic, comm3d, rank)),
+         neighbourRankToIndex(mapNeighbourRankToIndex(neighbourIndexToRank, numProcs)),
+         stencilConstants(coordinates.localSize, computeStencilMultipliers(coordinates),
+                          computeStencilOffset(coordinates), stencil, makeNeigbourBitMask(rank, neighbourIndexToRank),
+                          makeNeigbourIsNullBitMask(neighbourIndexToRank)) {}
+   #endif
 
    template <typename D> auto getMPITypes() {
       auto bytes = sizeof(D);
@@ -785,6 +813,7 @@ public:
                "Synchronization at ghost cell update failed");
    }
 
+   #ifdef USE_GPU
    void setGhostBufferAllocator(GhostCellCommunicator::BufferAllocator allocator) {
       ghostBufferAllocator = std::move(allocator);
    }
@@ -798,6 +827,7 @@ public:
    void updateGhostCellsDevice(std::span<D> data, cudaStream_t stream = nullptr) {
       ghostCellCommunicator.updateGhostCells(data.data(), stream);
    }
+   #endif
 
    /*! Perform an MPI_Allreduce with this grid's internal communicator
     * Function syntax is identical to MPI_Allreduce, except the final (communicator
@@ -844,6 +874,7 @@ public:
       }
    }
 
+   #ifdef USE_GPU
    /*! Parallelised for loop interface */
    template <typename Lambda, typename TimerCallBack, typename T>
    void parallel_for_GPU(TimerCallBack timerCallBack, int timerId, std::span<T> technical, Lambda loop_body) {
@@ -864,6 +895,7 @@ public:
       );
       timer.stop(getNumCells(), "Spatial Cells");  
    }
+   #endif
 
 /*! Same as above parallel_for but without parallelization */
    template <typename Lambda, typename TimerCallBack, typename T>
@@ -948,6 +980,7 @@ public:
       return result;
    }
 
+   #ifdef USE_GPU
    /*! Parallelised reduction loop interface */
    template <typename Lambda, typename TimerCallBack, typename Reducer, typename AtomicReducer, typename T, typename REAL>
    void parallel_reduction_GPU(TimerCallBack timerCallBack, int timerId, std::span<T> technical, Reducer reducer, AtomicReducer atomicReducer, const REAL neutral, REAL *result, Lambda loop_body) {
@@ -970,6 +1003,7 @@ public:
       );
       timer.stop(getNumCells(), "Spatial Cells");
    }
+   #endif
 
 /*! Same as above parallel_for but without parallelization */
    template <typename Lambda, typename TimerCallBack, typename Reducer, typename T, typename REAL>
@@ -1024,7 +1058,9 @@ private:
 
    //!< Datatypes for sending and receiving data
    std::unordered_map<size_t, std::tuple<std::array<MPI_Datatype, 27>, std::array<MPI_Datatype, 27>>> neighbourMPITypes;
+   #ifdef USE_GPU
    GhostCellCommunicator::BufferAllocator ghostBufferAllocator;
    GhostCellCommunicator ghostCellCommunicator;
+   #endif
 };
 } // namespace fsgrid
